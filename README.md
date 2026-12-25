@@ -646,7 +646,7 @@ You can also open the logs from the menu.
 
 ## Credits
 
-Created with AI assistance through testing and prompting by [butterbot6283](https://github.com/butterbot6283).
+Vibecoded with AI assistance through testing and prompting by [butterbot6283](https://github.com/butterbot6283).
 
 Libraries and services:
 

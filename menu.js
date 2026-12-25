@@ -99,6 +99,7 @@ const defaultConfig = {
     cleanFilename: true,
     romajiTitle: false,
     randomPoster: false,
+    portraitPoster: false,
     dont: "okay",
     slideshowInterval: 0,
     customImage: [""],
@@ -278,7 +279,7 @@ function line(label, value) {
 
 function getFullConfigText() {
     return [
-        line('Personal TMDb', config.personal_tmdb_token ? 'Set (Hidden)' : 'Empty (Using Default)'),
+        line('Personal TMDb', config.personal_tmdb_token ? 'Set (Hidden)' : 'Empty (Check TMDB_TOKEN or .tmdb-token)'),
         line('tmdb_id', `'${config.tmdb_id || ''}'`),
         line('customText', `'${config.customText || ''}'`),
         line('customBigText', `'${config.customBigText || ''}'`),
@@ -286,6 +287,7 @@ function getFullConfigText() {
         line('cleanFilename', config.cleanFilename),
         line('romajiTitle', config.romajiTitle),
         line('randomPoster', config.randomPoster),
+        line('portraitPoster', config.portraitPoster ? 'ON' : 'OFF'),
         line("Don't", `'${config.dont}'`),
         line('slideshowInterval', `${config.slideshowInterval} seconds`),
         line('customImage', `[${config.customImage.length} URL]`),
@@ -304,6 +306,7 @@ function loadConfig() {
             if (config.personal_tmdb_token === undefined) config.personal_tmdb_token = '';
             if (config.tmdb_id === undefined) config.tmdb_id = config.imdb_id || '';
             if (config.romajiTitle === undefined) config.romajiTitle = false;
+            if (config.portraitPoster === undefined) config.portraitPoster = false;
             if (config.randomPoster === undefined) config.randomPoster = true;
             if (config.dont === undefined) config.dont = 'okay';
             if (config.slideshowInterval === undefined) config.slideshowInterval = 0;
@@ -560,7 +563,7 @@ function printFullConfig() {
     console.log('==================================================');
     console.log('            ⚙️ CURRENT CONFIG.JSON STATUS          ');
     console.log('==================================================');
-    console.log(` [KEY]  Personal TMDb     : '${config.personal_tmdb_token ? 'Set (Hidden)' : 'Empty (Using Default)'}'`);
+    console.log(` [KEY]  Personal TMDb     : '${config.personal_tmdb_token ? 'Set (Hidden)' : 'Empty (Check TMDB_TOKEN or .tmdb-token)'}'`);
     console.log(` [TEXT] tmdb_id           : '${config.tmdb_id || ''}'`);
     console.log(` [TEXT] customText        : '${config.customText || ''}'`);
     console.log(` [TEXT] customBigText     : '${config.customBigText || ''}'`);
@@ -568,6 +571,7 @@ function printFullConfig() {
     console.log(` [SW]   cleanFilename     : ${config.cleanFilename}`);
     console.log(` [SW]   romajiTitle       : ${config.romajiTitle}`);
     console.log(` [SW]   randomPoster      : ${config.randomPoster}`);
+    console.log(` [SW]   portraitPoster    : ${config.portraitPoster ? 'ON' : 'OFF'}`);
     console.log(` [SW]   Don't             : '${config.dont}'`);
     console.log(` [IMG]  slideshowInterval : ${config.slideshowInterval} seconds`);
     console.log(` [IMG]  customImage       : [${config.customImage.length} URL]`);
@@ -579,7 +583,7 @@ function printTextConfig() {
     console.log('==================================================');
     console.log('             ⚙️ TEXT & IDs CONFIG                ');
     console.log('==================================================');
-    console.log(` [KEY]  Personal TMDb     : '${config.personal_tmdb_token ? 'Set (Hidden)' : 'Empty (Using Default)'}'`);
+    console.log(` [KEY]  Personal TMDb     : '${config.personal_tmdb_token ? 'Set (Hidden)' : 'Empty (Check TMDB_TOKEN or .tmdb-token)'}'`);
     console.log(` [TEXT] tmdb_id           : '${config.tmdb_id || ''}'`);
     console.log(` [TEXT] customText        : '${config.customText || ''}'`);
     console.log(` [TEXT] customBigText     : '${config.customBigText || ''}'`);
@@ -594,6 +598,7 @@ function printSwitchesConfig() {
     console.log(` [SW]   cleanFilename     : ${config.cleanFilename}`);
     console.log(` [SW]   romajiTitle       : ${config.romajiTitle}`);
     console.log(` [SW]   randomPoster      : ${config.randomPoster}`);
+    console.log(` [SW]   portraitPoster    : ${config.portraitPoster ? 'ON' : 'OFF'}`);
     console.log(` [SW]   Don't             : '${config.dont}'`);
     console.log('==================================================\n');
 }
@@ -710,6 +715,7 @@ function switchesMenuTui() {
     console.log(`3. Toggle romajiTitle   (${config.romajiTitle})`);
     console.log(`4. Toggle randomPoster  (${config.randomPoster})`);
     console.log(`5. Don't                (${config.dont})`);
+    console.log(`6. Toggle portraitPoster via wsrv.nl (${config.portraitPoster ? 'ON' : 'OFF'})`);
     console.log('0. 🔙 Back');
 
     rl.question('\nChoose an option: ', choice => {
@@ -718,6 +724,7 @@ function switchesMenuTui() {
             case '2': config.cleanFilename = !config.cleanFilename; saveConfig(); switchesMenuTui(); break;
             case '3': config.romajiTitle = !config.romajiTitle; saveConfig(); switchesMenuTui(); break;
             case '4': config.randomPoster = !config.randomPoster; saveConfig(); switchesMenuTui(); break;
+            case '6': config.portraitPoster = !config.portraitPoster; saveConfig(); switchesMenuTui(); break;
             case '5': config.dont = config.dont === 'okay' ? 'nah' : 'okay'; saveConfig(); switchesMenuTui(); break;
             case '0': mainMenuTui(); break;
             default: switchesMenuTui(); break;
@@ -955,6 +962,7 @@ function switchesMenuGui() {
         const choice = guiMenu('--- SWITCHES MENU ---', [
             ['autotmdb', '📽 Auto TMDb Menu (Poster/Episode/Date)'],
             ['toggles', '🕹️ Toggle cleanFilename / romajiTitle / randomPoster'],
+            ['portrait', `Portrait Poster via wsrv.nl (${config.portraitPoster ? 'ON' : 'OFF'})`],
             ['dont', `Toggle Don't  (saat ini: '${config.dont}')`],
             ['back', '🔙 Back']
         ]);
@@ -979,6 +987,9 @@ function switchesMenuGui() {
                 config.randomPoster = selected.includes('randomPoster');
                 saveConfig();
             }
+        } else if (choice === 'portrait') {
+            config.portraitPoster = !config.portraitPoster;
+            saveConfig();
         } else if (choice === 'dont') {
             config.dont = config.dont === 'okay' ? 'nah' : 'okay';
             saveConfig();

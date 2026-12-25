@@ -36,16 +36,26 @@ function convertTimeToSeconds(time) {
     return parts[0] * 3600 + parts[1] * 60 + parts[2];
 }
 
-const _baseHash = "=0EaSFXLzlTN1QDN11SVYNXcDVkSFlzTnR0Q4d1QjpUNtQ3UZRWW0xGes9kLRZGevpWS1lzVhpnSYplMKNETkp0QahmVtNmZsd0YopUeXZTS5NGbCNjYq5kbJNXS55EaOJjT3dGRPVTWykVerR0T10EVaVTQEpVMNRVW0klaJZTSplVMO5WSzlFROlHNT9EMZpmT6VFVOFzYU1kNJlmWpVTbJNXSD10aadkT4lleOhmUt5EbKpmTxk0VaVzYUpVeJd1T4llaapmQU5EbWRUTrpUaPlWUXRGaKlXZukjSp5UMJpXVJpUaPl2YHJGaKlXZ";
 
-// BARU: Pengekstrak Season & Episode dari Nama File (Super Aman / Strict)
+// Recognize fansub releases like "[Group] Show 01 (BD 1080p AV1) [CRC]".
+// Require release tags so numbers in ordinary film titles stay intact.
+function metadataName(filename) {
+    const match = filename.match(/^(.+?)\s+(\d{2,3})(?:v\d+)?\s+\(([^()]*)\)(?:\s*\[[^\]]+\])*\s*(\.\w+)?$/i);
+    if (!match || !/\b(?:BD|BluRay|WEB[- ]?DL|AV1|HEVC|x26[45]|\d{3,4}p)\b/i.test(match[3])) return filename;
+    const [, title, episode, , ext = ''] = match;
+    if (!/^\[.+?\]/.test(title) && !episode.startsWith('0')) return filename;
+    if (/\bS\d+E\d+\b/i.test(title)) return filename;
+    const season = title.match(/\b(?:Season|S)\s*(\d+)$/i)?.[1] || '01';
+    return `${title} S${season}E${episode}${ext}`;
+}
+
 function parseSeasonEpisode(filename) {
     let season = null;
     let episode = null;
     let isExplicit = false;
 
     // Normalisasi string: hapus kurung tag encoder dan ubah titik/underscore jadi spasi
-    const normalizedName = filename.replace(/\[.*?\]|\(.*?\)/g, ' ').replace(/[\._]/g, ' ');
+    const normalizedName = metadataName(filename).replace(/\[.*?\]|\(.*?\)/g, ' ').replace(/[\._]/g, ' ');
 
     // 1. Format ketat menempel/terpisah: S01E05, S1 E5, Season 1 Episode 5
     const s0e0 = normalizedName.match(/\b[Ss](\d+)\s*[Ee](\d+)\b/);
@@ -77,4 +87,4 @@ function parseSeasonEpisode(filename) {
     return { season: null, episode: null, isExplicit: false };
 }
 
-module.exports = { cleanName, getFallbackName, formatTime, _baseHash, convertTimeToSeconds, parseSeasonEpisode };
+module.exports = { metadataName, cleanName, getFallbackName, formatTime, convertTimeToSeconds, parseSeasonEpisode };

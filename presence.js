@@ -2,23 +2,30 @@
 const fs = require('fs');
 const path = require('path');
 const mpc = require('./mpc');
-const { buildPayload } = require('./payload');
+const { resolvePoster } = require('./poster');
+const { createDelivery } = require('./delivery');
+const { buildPayload, resetTimestamps } = require('./payload');
 const logger = require('./logger');
 const { fetchMetadata, fetchTitles } = require('./metadata');
-const utils = require('./utils');
+const { parseMedia } = require('./parser');
 
 const configPath = path.join(__dirname, 'config.json');
 let config = {};
 
 const loadConfig = () => {
     try {
-        if (fs.existsSync(configPath)) return JSON.parse(fs.readFileSync(configPath, 'utf-8'));
-    } catch (e) {}
+        const next = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
+        if (!next || typeof next !== 'object' || Array.isArray(next)) throw new TypeError();
+        return next;
+    } catch (err) {
+        console.warn('Keeping last valid config', err.code || err.name);
+    }
     return config;
 };
 config = loadConfig();
 
-let lastPlaybackState = 'offline';
+let pending = null;
+let mediaKey = null;
 let lastMpcStatus = null;
 
 let cachedPosters = [], currentPosterIndex = 0, lastSlideshowTick = 0;
@@ -46,136 +53,142 @@ const resetPresenceCaches = () => {
 let configTimeout = null;
 let updateCallback = null;
 
-fs.watch(configPath, (eventType) => {
-    if (eventType === 'change') {
-        if (configTimeout) clearTimeout(configTimeout);
-        configTimeout = setTimeout(async () => {
-            const newConfig = loadConfig();
-            const oldConfig = { ...config };
-            config = newConfig;
-
-            const apiChanged = oldConfig.autoPoster !== newConfig.autoPoster ||
-            oldConfig.autoEpisode !== newConfig.autoEpisode ||
-            oldConfig.autoDate !== newConfig.autoDate ||
-            oldConfig.romajiTitle !== newConfig.romajiTitle ||
-            oldConfig.dont !== newConfig.dont ||
-            oldConfig.tmdb_id !== newConfig.tmdb_id ||
-            oldConfig.cleanFilename !== newConfig.cleanFilename;
-
-            const visualChanged = oldConfig.customText !== newConfig.customText ||
-            oldConfig.customBigText !== newConfig.customBigText ||
-            oldConfig.randomPoster !== newConfig.randomPoster ||
-            oldConfig.slideshowInterval !== newConfig.slideshowInterval ||
-            JSON.stringify(oldConfig.customImage) !== JSON.stringify(newConfig.customImage);
-
-            if (apiChanged || visualChanged) {
-                const changedKeys = Object.keys(newConfig).filter(k => JSON.stringify(oldConfig[k]) !== JSON.stringify(newConfig[k]));
-                logger.logConfigChanged(changedKeys, apiChanged);
-                if (apiChanged) {
-                    resetPresenceCaches();
-                }
-
-                if (lastMpcStatus && !lastMpcStatus.isOffline && updateCallback) {
-                    // Config changes are event-driven. Do not wait for the next
-                    // 5-second MPC poll before updating Discord.
-                    await updatePresence(lastMpcStatus, updateCallback);
-                }
-            }
-        }, 500);
-    }
-});
-
-const setUpdateCallback = (cb) => { updateCallback = cb; };
-const getConfig = () => config;
-
-async function refreshPresenceAfterTxtChange(filename) {
-    if (!lastMpcStatus || lastMpcStatus.isOffline || !updateCallback || !currentWatchedFolder) return;
-
-    // Reset only the presence/metadata layer. Keep ffprobe/player caches.
+function invalidate() {
+    pending?.controller.abort();
+    pending = null;
+    mediaKey = null;
     resetPresenceCaches();
-
-    // tmdb.txt/group.txt/mal.txt are cached in mpc.js, so explicitly refresh
-    // them only when a relevant TXT file actually changes.
-    if (/^(tmdb|group|mal)\.txt$/i.test(filename)) {
-        mpc.refreshTxtMetadata(currentWatchedFolder);
-    }
-
-    // Fetch the current MPC state once so newly changed TXT metadata is
-    // reflected immediately. This is event-driven, not a repeating poll.
-    const freshStatus = await mpc.getMpcStatus(config);
-    if (!freshStatus || freshStatus.isOffline || freshStatus.isError) return;
-
-    lastMpcStatus = freshStatus;
-    await updatePresence(freshStatus, updateCallback);
 }
 
+// Watching the directory also handles editors that replace the config inode.
+const configWatcher = fs.watch(__dirname, (_, filename) => {
+    if (filename && filename !== 'config.json') return;
+    clearTimeout(configTimeout);
+    configTimeout = setTimeout(() => {
+        const next = loadConfig();
+        const keys = new Set([...Object.keys(config), ...Object.keys(next)]);
+        const changes = [...keys].filter(k => JSON.stringify(config[k]) !== JSON.stringify(next[k]));
+        if (!changes.length) return;
+        config = next;
+        const visual = ['portraitPoster', 'customText', 'customBigText', 'customImage', 'randomPoster', 'slideshowInterval'];
+        const reload = changes.some(k => !visual.includes(k));
+        logger.logConfigChanged(changes, reload);
+        if (reload) invalidate();
+        const portraitOnly = changes.length === 1 && changes[0] === 'portraitPoster';
+        if (pending && !reload) pending.redraw = true;
+        else updateCallback?.(portraitOnly ? lastMpcStatus : undefined);
+    }, 500);
+});
+configWatcher.on('error', err => console.warn('Config watcher failed', err.code));
+configWatcher.unref();
+
+const setUpdateCallback = cb => { updateCallback = cb; };
+const getConfig = () => config;
+
 function watchVideoFolder(folder) {
-    if (folder === currentWatchedFolder) return;
-
-    if (txtWatcher) txtWatcher.close();
-    if (txtWatchTimeout) clearTimeout(txtWatchTimeout);
-
+    if (folder === currentWatchedFolder && txtWatcher) return;
+    txtWatcher?.close();
+    txtWatcher = null;
+    clearTimeout(txtWatchTimeout);
     currentWatchedFolder = folder;
-    if (!folder) {
-        txtWatcher = null;
-        return;
-    }
-
-    // Prime the TXT cache once when entering a new folder. Subsequent 5-second
-    // MPC polls reuse this cached result and do not touch the TXT files.
-    mpc.refreshTxtMetadata(folder);
-
+    if (!folder) return;
     try {
-        txtWatcher = fs.watch(folder, (eventType, filename) => {
-            if (!filename || !/^(tmdb|titles|group|mal)\.txt$/i.test(filename)) return;
-
-            logger.logTxtWatcherEvent(filename);
-
-            // Editors may emit multiple fs.watch events for one save/replace.
-            // Debounce them so one logical edit causes only one RPC refresh.
-            if (txtWatchTimeout) clearTimeout(txtWatchTimeout);
-            txtWatchTimeout = setTimeout(async () => {
-                try {
-                    await refreshPresenceAfterTxtChange(filename);
-                } catch (e) {}
+        txtWatcher = fs.watch(folder, (_, filename) => {
+            if (filename && !/^(tmdb|titles(?:_s\d+)?|group|mal)\.txt$/i.test(filename)) return;
+            logger.logTxtWatcherEvent(filename || 'TXT');
+            clearTimeout(txtWatchTimeout);
+            txtWatchTimeout = setTimeout(() => {
+                if (folder !== currentWatchedFolder) return;
+                invalidate();
+                mpc.refreshTxtMetadata(folder);
+                updateCallback?.();
             }, 200);
         });
-    } catch (e) {
-        txtWatcher = null;
+        txtWatcher.on('error', err => {
+            console.warn('TXT watcher failed', err.code);
+            if (currentWatchedFolder === folder) watchVideoFolder(null);
+        });
+        txtWatcher.unref();
+    } catch (err) {
+        console.warn('TXT watcher unavailable', err.code);
     }
+}
+
+let owner, delivery, offline = false;
+
+function resetPlayback() {
+    invalidate();
+    resetTimestamps();
+    lastMpcStatus = null;
+    watchVideoFolder(null);
+    mpc.resetMpcCache();
+}
+
+function disconnect() {
+    delivery?.close();
+    delivery = owner = null;
+    offline = false;
+    logger.resetOfflineStatus();
+    resetPlayback();
+}
+
+function selectEpisode(status, parsed) {
+    if (parsed?.episodes?.length !== 2) return parsed;
+    const second = status.duration > 0 && status.position >= status.duration / 2;
+    return { ...parsed, episode: parsed.episodes[second ? 1 : 0] };
 }
 
 async function handleStatus(status, client) {
-    lastMpcStatus = status;
-
-    if (status && status.isError) {
-        logger.logMpcError(status.errorCode, status.errorMessage);
-        lastPlaybackState = 'offline';
-        if (client && client.user) client.user.clearActivity().catch(() => {});
-        resetPresenceCaches();
-        mpc.resetMpcCache();
+    if (!client?.user) return;
+    if (owner !== client) {
+        if (owner) disconnect();
+        owner = client;
+        delivery = createDelivery(client);
+    }
+    if (!status || status.isOffline || status.isError) {
+        if (!offline) {
+            offline = true;
+            resetPlayback();
+            if (status?.isError) logger.logMpcError(status.errorCode, status.errorMessage);
+            else logger.logOffline();
+        }
+        await delivery.clear();
         return;
     }
 
-    if (!status || status.isOffline) {
-        logger.logOffline();
-        lastPlaybackState = 'offline';
-        if (client && client.user) client.user.clearActivity().catch(() => {});
-        resetPresenceCaches();
-        mpc.resetMpcCache();
-        return;
-    }
-
+    offline = false;
     logger.resetOfflineStatus();
-    const currentState = status.isPlaying ? 'playing' : (status.isPaused ? 'paused' : 'stopped');
-    lastPlaybackState = currentState;
+    const sameFile = lastMpcStatus?.rawFileName === status.rawFileName &&
+        lastMpcStatus?.filePath === status.filePath;
+    const parsed = selectEpisode(status, status.parsed || (sameFile ? cachedFetchedTitles?.media : undefined));
+    status = { ...status, parsed, sampledAt: status.sampledAt ?? Date.now() };
+    lastMpcStatus = status;
+    watchVideoFolder(status.filePath ? path.dirname(status.filePath) : null);
+    const key = JSON.stringify([status.filePath || status.rawFileName, status.rawFileName,
+        status.tmdbID, status.groupID, status.malID]);
+    if (key !== mediaKey || (pending && status.isStopped !== pending.stopped) ||
+        (parsed?.episodes?.length === 2 && cachedFetchedTitles && parsed.episode !== cachedFetchedTitles.media.episode)) {
+        invalidate();
+        mediaKey = key;
+    }
+    if (pending) {
+        if (pending.sending) pending.redraw = true;
+        return;
+    }
 
-    await updatePresence(status, async (payload) => {
-        if (client && client.user) client.user.setActivity(payload).catch(() => {});
-    });
+    const job = { controller: new AbortController(), stopped: status.isStopped };
+    pending = job;
+    try {
+        await updatePresence(status, delivery, job.controller.signal);
+    } finally {
+        if (pending === job) {
+            pending = null;
+            if (job.redraw) updateCallback?.(lastMpcStatus);
+        }
+    }
 }
 
-async function updatePresence(mpcStatus, setActivity) {
+async function updatePresence(mpcStatus, session, signal) {
     if (!mpcStatus) return;
 
     let showTitle = null;
@@ -184,13 +197,19 @@ async function updatePresence(mpcStatus, setActivity) {
     let fetchedReleaseDate = null;
     let forcedSeason = null;
 
-    const currentFolder = mpcStatus.filePath ? path.dirname(mpcStatus.filePath) : null;
-    if (currentFolder && currentFolder !== currentWatchedFolder) {
-        watchVideoFolder(currentFolder);
-    }
-
     if (isNewMedia) {
-        const titles = await fetchTitles(mpcStatus.fileName, mpcStatus.filePath || null);
+        const base = mpcStatus.parsed || await parseMedia(mpcStatus.rawFileName, { config, filePath: mpcStatus.filePath });
+        if (signal.aborted) return;
+        const parsed = selectEpisode(lastMpcStatus, base);
+        let titles = await fetchTitles(mpcStatus.rawFileName, mpcStatus.filePath || null, parsed);
+        if (!titles.media) titles.media = parsed;
+        if (signal.aborted) return;
+        const selected = selectEpisode(lastMpcStatus, titles.media);
+        if (selected.episode !== titles.media.episode) {
+            titles = await fetchTitles(mpcStatus.rawFileName, mpcStatus.filePath || null, selected);
+            if (signal.aborted) return;
+        }
+        lastMpcStatus.parsed = titles.media;
         cachedFetchedTitles = titles;
         fetchedEpisodeTitle = titles.episodeTitle;
         fetchedReleaseDate = titles.releaseDate;
@@ -207,13 +226,14 @@ async function updatePresence(mpcStatus, setActivity) {
     mpcStatus.tmdbID !== lastTmdbId ||
     config.tmdb_id !== lastConfigTmdbId || currentAutoTrigger !== lastAutoTrigger;
 
-    if (needsFetch && (mpcStatus.tmdbID || config.tmdb_id || config.autoPoster || config.autoEpisode || config.autoDate)) {
+    if (!mpcStatus.isStopped && needsFetch && (mpcStatus.tmdbID || config.tmdb_id || config.autoPoster || config.autoEpisode || config.autoDate)) {
         if (isNewMedia || mpcStatus.rawFileName !== lastFetchedFileName) {
             cachedPosters = []; currentPosterIndex = 0; currentCustomImageIndex = 0;
             cachedShowTitle = null; cachedAnilistMatchMode = null; cachedApiEpisodeTitle = null; cachedPosterSource = null; cachedPosterDebug = null; cachedMediaUrl = null; cachedTitleSourceDebug = 'none'; cachedTmdbReleaseDate = null; cachedTmdbTagline = null;
         }
 
-        const result = await fetchMetadata(mpcStatus.tmdbID, mpcStatus.groupID, mpcStatus.malID, mpcStatus.filePath, utils.cleanName(mpcStatus.rawFileName, config));
+        const result = await fetchMetadata(mpcStatus.tmdbID, mpcStatus.groupID, mpcStatus.malID, mpcStatus.filePath, { raw: mpcStatus.rawFileName, local: cachedFetchedTitles }, config, signal);
+        if (signal.aborted) return;
         if (!result.retry) {
             if (result.showTitle) showTitle = result.showTitle;
 
@@ -239,6 +259,8 @@ async function updatePresence(mpcStatus, setActivity) {
         }
     }
 
+    // A newer poll may have observed a pause or seek during the lookup.
+    mpcStatus = lastMpcStatus;
     const validCustomImages = Array.isArray(config.customImage) ? config.customImage.filter(img => img.trim() !== "") : [];
     const hasCustomImage = validCustomImages.length > 0;
 
@@ -272,13 +294,19 @@ async function updatePresence(mpcStatus, setActivity) {
 
     const playerAppearance = mpcStatus.playerAppearance || mpc.DEFAULT_PLAYER_APPEARANCE;
     let largeImageKey = playerAppearance.largeImageKey;
+    let portrait = false;
     if (hasCustomImage) {
         largeImageKey = validCustomImages[currentCustomImageIndex] || validCustomImages[0];
-    } else if (config.autoPoster && cachedPosters.length > 0) {
-        largeImageKey = cachedPosters[currentPosterIndex];
+    } else if (!mpcStatus.isStopped && config.autoPoster && cachedPosters.length > 0) {
+        const selected = cachedPosters[currentPosterIndex];
+        const settings = config;
+        largeImageKey = await resolvePoster(selected, settings.portraitPoster === true, signal);
+        if (signal.aborted || settings !== config) return;
+        portrait = largeImageKey.startsWith('https://wsrv.nl/?url=image.tmdb.org/');
+        mpcStatus = lastMpcStatus;
     }
 
-    const parsedSE = utils.parseSeasonEpisode(mpcStatus.rawFileName);
+    const parsedSE = cachedFetchedTitles.media;
     let finalEpisodeTitle = null;
 
     if (fetchedEpisodeTitle) {
@@ -297,6 +325,10 @@ async function updatePresence(mpcStatus, setActivity) {
         } else {
             finalEpisodeTitle = `Episode ${parsedSE.episode}: ${cachedApiEpisodeTitle}`;
         }
+    }
+
+    if (!finalEpisodeTitle && parsedSE.episodes?.length === 2 && config.autoEpisode && !config.customText?.trim()) {
+        finalEpisodeTitle = `Episode ${parsedSE.episode}`;
     }
 
     const finalReleaseDate = (config.autoDate ? cachedTmdbReleaseDate : null) || fetchedReleaseDate;
@@ -343,8 +375,15 @@ async function updatePresence(mpcStatus, setActivity) {
         ];
     }
 
+    // Strip both fields after every override, including the movie tagline date.
+    if (portrait) {
+        delete activityPayload.smallImageKey;
+        delete activityPayload.smallImageText;
+    }
+    pending.sending = true;
+    await session.send(activityPayload, mpcStatus, signal);
+    if (signal.aborted) return;
     try {
-        if (setActivity) await setActivity(activityPayload);
         const currentMediaState = mpcStatus.isPlaying ? 'PLAYING' : (mpcStatus.isPaused ? 'PAUSED' : 'STOPPED');
 
         if (isNewMedia) {
@@ -379,7 +418,7 @@ async function updatePresence(mpcStatus, setActivity) {
                 cachedApiEpisodeTitle: config.autoEpisode ? cachedApiEpisodeTitle : null,
                 fetchedEpisodeTitle,
                 posterCount: cachedPosters.length,
-                showTitle: showTitle,
+                showTitle: showTitle, mediaUrl: cachedMediaUrl,
                 titleSourceDebug: cachedTitleSourceDebug,
                 anilistMatchMode: cachedAnilistMatchMode
             };
@@ -388,7 +427,7 @@ async function updatePresence(mpcStatus, setActivity) {
         } else {
             logger.logStateUpdate(currentMediaState, activityPayload);
         }
-    } catch (err) {}
+    } catch (err) { console.warn("Presence logging failed", err.code || err.name); }
 }
 
-module.exports = { getConfig, handleStatus, setUpdateCallback };
+module.exports = { getConfig, handleStatus, setUpdateCallback, disconnect };

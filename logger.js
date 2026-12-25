@@ -212,12 +212,15 @@ function logNewMedia(mpcStatus, activityPayload, debugData, config) {
     // Episode parser is part of input resolution because it determines which
     // TMDb season/episode data and AniList date are relevant later.
     console.log(`\n   ├─ Episode parser`);
+    if (debugData.cachedPosterDebug?.matchScore != null) {
+        console.log(statusLine('TMDb match score', '🔎', String(debugData.cachedPosterDebug.matchScore)));
+    }
     const parsedEpisode = cachedFetchedTitles?.parsedEpisode;
     const titlesFile = cachedFetchedTitles?.titlesFile;
     const loadedCount = cachedFetchedTitles?.loadedCount ?? 0;
     const forcedSeason = debugData.cachedFetchedTitles?.forcedSeason ?? null;
 
-    console.log(statusLine('Parsed episode', parsedEpisode ? '✅' : '⚠️', parsedEpisode ?? 'Not detected'));
+    console.log(statusLine('Parsed episode', parsedEpisode ? '✅' : '⚠️', cachedFetchedTitles?.episodes?.join(', ') || (parsedEpisode ?? 'Not detected')));
     console.log(statusLine('Titles file', titlesFile ? '✅' : '—', titlesFile || 'None'));
     console.log(statusLine('Loaded title count', loadedCount > 0 ? '✅' : '—', String(loadedCount)));
     console.log(statusLine('Forced season', forcedSeason !== null && forcedSeason !== undefined ? '✅' : '—', forcedSeason ?? 'None'));
@@ -273,13 +276,16 @@ function logNewMedia(mpcStatus, activityPayload, debugData, config) {
         }
     }
 
+    if (!txtMal && titleSourceDebug === 'anilist') {
+        console.log(statusLine('AniList resolver', '🔎', debugData.anilistMatchMode || 'cached title'));
+    }
     if (txtMal) {
         if (debugData.anilistMatchMode === 'mal.txt') {
             console.log(statusLine('AniList resolver', '🎯', `MAL ID ${txtMal} from mal.txt used as absolute match`));
         } else if (!config.romajiTitle) {
             console.log(statusLine('AniList resolver', '—', `mal.txt present (MAL ${txtMal}) but romajiTitle is OFF`));
         } else if (debugData.anilistMatchMode === 'date-exact' || titleSourceDebug === 'anilist') {
-            console.log(statusLine('AniList resolver', '🔎', `mal.txt present (MAL ${txtMal}), but current result came from exact-date resolver`));
+            console.log(statusLine('AniList resolver', '🔎', `mal.txt present (MAL ${txtMal}), but current result came from a different mapping`));
         } else {
             console.log(statusLine('AniList resolver', '⚠️', `mal.txt present (MAL ${txtMal}) but was not used`));
         }

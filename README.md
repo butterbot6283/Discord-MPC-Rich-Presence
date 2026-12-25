@@ -11,6 +11,26 @@ It can:
 - cache API results locally
 - reload `config.json` and folder metadata without restarting the player
 
+## RPC updates and performance (1.4.0)
+
+MPC is still polled every five seconds, including while paused, stopped or offline. Discord receives the final activity on changes to media, playback, artwork, text, buttons or links. A drift of more than 1.5 seconds from the last successful update corrects the clock. Positive playback speed multipliers reported by the player scale the playing timestamps. Failed sends and clears can retry on the next poll. Closing MPC clears the activity once. Reconnecting to Discord starts a fresh session. Config and TXT watchers remain active during playback.
+
+For two episodes in one file, the title and release date switch at the midpoint. For example, a 44-minute `[Kusonime] Korra Book 3 - 01-02.mkv` switches to episode 2 at 22:00 on the next poll. Seeking back selects episode 1. The progress bar covers the full file. Unknown duration and longer ranges retain the first episode. Equal halves are an estimate, independent of chapter boundaries. When automatic episode titles are enabled and no title is available, the episode number can still be shown.
+
+Run `npm run benchmark:performance` to simulate two hours of steady playback followed by pause, resume, seeks, slideshow, idle, offline, failures and reconnect. The harness measures the local Node process with temporary JSON files and simulated MPC, metadata and Discord. Counts include failed attempts. Cache hits refer to ID reads. CPU time, peak RSS, event loop delay and read latency describe an accelerated run. They do not measure two hours of real desktop usage. To compare versions, run the same benchmark script in each checkout with the same Node version and dependencies.
+
+## Filename parser and offline benchmark (1.2.0)
+
+The parser combines explicit episode markers, release numbers, folder context, embedded FFprobe titles and TV/movie candidates from `@ctrl/video-filename-parser`. A season specified in `titles_sX.txt` takes precedence. Ranges such as `01-02` are recorded in the log. NCOP, NCED, trailers and other extras skip episode lookup.
+
+Run `npm test` for the portable regression suite. Run `npm run benchmark:parser` for the local collection under `/mnt/External/Not Watched` and `/mnt/External/Videos`, or pass your own folders:
+
+```sh
+npm run benchmark:parser -- "/path/to/shows" "/path/to/movies" --verbose
+```
+
+The scan reads directory entries and parser configuration locally. It skips symlinks and hidden entries, does not open videos, run FFprobe, call APIs or write caches. Use `--unlabelled` to list files missing from the optional local reference. The Git-ignored `.parser-reference.json` maps the first 24 hex characters of SHA-256 of `folderBasename/filename` to arrays such as `["tv",2,1,2]` (season 2, episodes 1 and 2), `["movie"]`, `["extra"]` or `["unknown"]`. Without a reference the command reports counts only. Labels come from filename and folder conventions, not verified TMDb records. The command exits nonzero on mismatches, unreadable folders or an empty scan.
+
 ## Preview
 
 ### Playing
@@ -163,19 +183,12 @@ Use the menu to:
 
 ## TMDb Setup
 
-The project includes a shared TMDb token.
+For online lookups, create a Bearer token in [TMDb API settings](https://www.themoviedb.org/settings/api).
+Set the `TMDB_TOKEN` environment variable or save the token alone in `.tmdb-token` beside `index.js`. This file is ignored by Git. Restrict it to your user account and restart the process after changing it.
 
-You can add your own TMDb Bearer token for higher rate limits:
+The existing menu and `personal_tmdb_token` in `config.json` still take priority over the environment and file. Keep personal tokens out of commits because `config.json` is tracked. Without a token the player, local titles and existing cache still work.
 
-1. Create a token at [TMDb API settings](https://www.themoviedb.org/settings/api).
-2. Put it in `config.json` as `personal_tmdb_token`.
-3. You can also change it from the menu.
-
-```json
-{
-  "personal_tmdb_token": ""
-}
-```
+Run `npm test` for offline regression tests.
 
 ## How Metadata Lookup Works
 
@@ -185,21 +198,23 @@ The script checks metadata in this order:
 2. `tmdb_id` in `config.json`
 3. Automatic search from the filename
 
-FFprobe only reads the embedded video `title` tag. It does not supply the TMDb ID, AniList ID, or release date.
+FFprobe can provide an embedded title and episode markers, but never a TMDb or MAL ID.
 
 When the script cannot find a title tag, it uses the filename.
 
 ### Filename Search
 
-When the folder has no TMDb ID, the script tries several searches:
+### Smart Metadata Resolver (1.3.0)
 
-1. cleaned title + year
-2. cleaned title
-3. the other media type, TV or Movie
-4. the title without explicit season markers such as `S2`, `Season 2`, `Part 2`, or `Cour 2`
-5. the title without a trailing standalone number or Roman numeral
+When no explicit ID or usable cache entry is available, the resolver ranks TMDb candidates by normalized title, original title, aliases, release year, media type and available season information. The score is a heuristic, not a probability. Candidates below 76 points or less than five points ahead of another result are skipped for that search. The resolver retries eligible title variants and can leave the result unresolved instead of storing an uncertain ID.
 
-The terminal log shows each search attempt.
+With `romajiTitle` enabled, unresolved searches can send the parsed title to AniList to try English, romaji, native and synonym aliases. Search results are reused in memory, including a short cooldown after rate limiting. No new API key is needed.
+
+### Metadata benchmark
+
+- `npm run benchmark:metadata` runs offline ranking and title-selection checks against fixed cases.
+- `npm run benchmark:metadata -- --live` contacts TMDb and AniList for five public test cases only, checks IDs and repeat lookups, and removes its temporary cache. It uses the configured TMDb token and requires network access. Online results may change.
+- `npm run benchmark:metadata -- --library` audits existing local caches read-only under the parser benchmark roots. Append quoted folder paths to use different roots. It reports missing IDs, rejected alternatives and conflicts for titles with known references. Other IDs are counted, not certified as correct.
 
 ## Anime Titles with AniList
 
@@ -230,9 +245,11 @@ Without `mal.txt`, the script compares:
 - AniList `startDate`
 - AniList media format
 
-The premiere date must match exactly. The resolver does not take the first AniList search result.
+The resolver prefers exact premiere dates. A one-day difference is accepted only with strong title agreement and a compatible format. Ambiguous entries are skipped. The resolver retries the standard and native titles when available and can shorten a long filename query.
 
-For Season 0, the resolver prefers OVA, ONA, and Special formats. For normal seasons, it avoids those formats.
+Movies use MOVIE. Season 0 accepts OVA, ONA and specials. Regular seasons accept TV, TV_SHORT and ONA. A Japanese transliteration or Japanese animation origin can also identify an anime whose TMDb language is English.
+
+If AniList cannot resolve the entry, TMDb romaji alternatives containing diacritics are ignored, including previously cached alternatives. The standard title stays available. Cached MAL mappings are scoped to the selected season. Only a real `mal.txt` is treated as a manual override.
 
 ### `mal.txt`
 
@@ -384,6 +401,7 @@ Example:
     "cleanFilename": true,
     "romajiTitle": false,
     "randomPoster": false,
+    "portraitPoster": false,
     "slideshowInterval": 0,
     "dont": "okay",
     "customImage": [
@@ -414,6 +432,7 @@ Example:
 | `autoDate` | bool | `false` | Shows release dates from TMDb or local metadata. |
 | `cleanFilename` | bool | `true` | Cleans filenames before searching. |
 | `romajiTitle` | bool | `false` | Enables AniList anime title resolution. |
+| `portraitPoster` | bool | `false` | Fits automatic TMDb posters into a transparent square using wsrv.nl. |
 | `randomPoster` | bool | `false` | Randomizes poster or slideshow selection. |
 | `slideshowInterval` | number | `0` | Slideshow interval in seconds. `0` disables it. |
 | `dont` | string | `okay` | Internal option. |
@@ -423,6 +442,18 @@ Example:
 ## Posters and Slideshow
 
 The script fetches and caches TMDb posters for each video.
+
+### Portrait Poster (optional, v1.2.1)
+
+Open **Edit Switches** and choose **6** in the terminal or **Portrait Poster via wsrv.nl** in Windows Forms or KDE. You can also set `"portraitPoster": true` in `config.json`. After loading v1.2.1, toggling this setting refreshes the current activity without restarting or fetching metadata again.
+
+- **OFF** (default) sends the original TMDb artwork directly and keeps the existing playback icon and tooltip.
+- **ON** sends the public TMDb image URL to [wsrv.nl](https://wsrv.nl/docs/fit#contain) to fit the full poster inside a transparent 1024 × 1024 PNG. Discord receives the transformed URL. The small playback icon and tooltip are omitted only when this mode succeeds.
+- Custom images, player logos and idle activity bypass the proxy. Poster selection, language preferences and slideshow order work as before.
+
+The app checks the proxy with a header-only request (3.5 second timeout). If the request fails or the response is not a valid PNG content type, it uses the direct original URL and restores the regular playback icon. Successful checks are reused for one hour and failures for five minutes, with up to 128 entries in memory. Discord fetches the image independently, so failures on Discord's side after a successful check cannot be detected locally.
+
+New metadata stores direct TMDb original URLs. Existing `w500` cache entries are upgraded at display time. No cache deletion, image downloads to disk, new packages or hosting account are required.
 
 ### Poster selection
 

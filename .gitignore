@@ -1,0 +1,4 @@
+node_modules/
+.tmdb-token
+rpc_cache.json
+.parser-reference.json

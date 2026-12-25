@@ -4,6 +4,11 @@ const { formatTime, getFallbackName } = require('./utils');
 let idleStartTimestamp = null;
 let pausedStartTimestamp = null;
 let pausedEndTimestamp = null;
+let pausedKey = null;
+
+function resetTimestamps() {
+    idleStartTimestamp = pausedStartTimestamp = pausedEndTimestamp = pausedKey = null;
+}
 
 function buildPayload(mpcStatus, showTitle, fetchedEpisodeTitle, fetchedReleaseDate, largeImageKey, config, tmdbUrl, mediaType) {
     const playerAppearance = mpcStatus.playerAppearance || { name: 'MPC-HC', largeImageKey: 'https://i.imgur.com/MwZqLN8.png' };
@@ -57,7 +62,9 @@ function buildPayload(mpcStatus, showTitle, fetchedEpisodeTitle, fetchedReleaseD
     let endTimestamp;
 
     if (mpcStatus.isPaused) {
-        if (pausedStartTimestamp === null) {
+        const key = JSON.stringify([mpcStatus.filePath, mpcStatus.rawFileName, mpcStatus.position]);
+        if (pausedStartTimestamp === null || pausedKey !== key) {
+            pausedKey = key;
             pausedStartTimestamp = Date.now() - (mpcStatus.position * 1000);
             pausedEndTimestamp = pausedStartTimestamp + (mpcStatus.position * 1000);
         }
@@ -65,8 +72,9 @@ function buildPayload(mpcStatus, showTitle, fetchedEpisodeTitle, fetchedReleaseD
         startTimestamp = pausedStartTimestamp;
         endTimestamp = pausedEndTimestamp;
     } else {
-        startTimestamp = Date.now() - (mpcStatus.position * 1000);
-        endTimestamp = startTimestamp + (mpcStatus.duration * 1000);
+        const secondsToMs = 1000 / (mpcStatus.playbackRate || 1);
+        startTimestamp = Math.round((mpcStatus.sampledAt ?? Date.now()) - mpcStatus.position * secondsToMs);
+        endTimestamp = startTimestamp + Math.round(mpcStatus.duration * secondsToMs);
     }
 
     let nameText, detailsText, statusType;
@@ -116,4 +124,4 @@ function buildPayload(mpcStatus, showTitle, fetchedEpisodeTitle, fetchedReleaseD
     return payload;
 }
 
-module.exports = { buildPayload };
+module.exports = { buildPayload, resetTimestamps };

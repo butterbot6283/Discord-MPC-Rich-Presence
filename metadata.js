@@ -1,7 +1,8 @@
 // metadata.js
 const fs = require('fs');
 const path = require('path');
-const { parseSeasonEpisode } = require('./utils');
+const { safeAlternative, rankTmdb, chooseAliases, animeQueries } = require('./resolver');
+const { parseMedia, legacyTitle } = require('./parser');
 const {
     getTmdbToken,
     formatApiDate,
@@ -9,7 +10,7 @@ const {
     fetchAnilistTitle,
     fetchTmdbDetails,
     cleanTitleForAnilist,
-    tmdbGet
+    searchAnime, tmdbGet
 } = require('./tmdb');
 
 const POSTER_CACHE_VERSION = 2;
@@ -26,33 +27,26 @@ const fetchCachedIds = (videoDir, cleanedName) => {
     if (!videoDir || !cleanedName) return { tmdbID: null, groupID: null, malID: null };
 
     try {
-        const rawTitle = cleanedName.replace(/\.+[a-zA-Z0-9]+$/, '');
-        let cleanTitle = rawTitle.replace(/\[.*?\]/g, '');
-        const yearMatch = cleanTitle.match(/\b(19\d{2}|20\d{2})\b/);
-        if (yearMatch) cleanTitle = cleanTitle.substring(0, yearMatch.index).trim();
-        cleanTitle = cleanTitle
-            .replace(/[_\-\s]+(?:S\d+E\d+|Season|Book|Part|Episode|Ep|E)\s*\d+.*/i, '')
-            .replace(/[_\-\s]*[_\-]+[_\-\d\s]+$/, '')
-            .replace(/S\d+E\d+.*/i, '')
-            .replace(/(?:Season|Book|Part|Episode|Ep)\s*\d+.*/i, '')
-            .replace(/\bE\d{1,4}\b.*/i, '')
-            .replace(/\b(BD|DVD|HD|Dub Indonesia|Dubbed|Dub|Sub|Raw|OVA|ONA|NC|Creditless)\b/gi, '')
-            .replace(/[\._\-\(\)\[\]]/g, ' ')
-            .replace(/\s{2,}/g, ' ')
-            .trim();
+        const cleanTitle = typeof cleanedName === 'string' ? legacyTitle(cleanedName) : cleanedName.title;
+        const previousTitle = cleanedName.legacyTitle;
         const folderCache = path.join(videoDir, 'rpc_cache.json');
         const fallbackCache = path.join(__dirname, 'rpc_cache.json');
         // Reading a folder cache must not depend on write permission. This is
         // important for mounted/removable drives where an existing cache is
         // readable even though Node reports the directory as non-writable.
-        const cachePath = fs.existsSync(folderCache) ? folderCache : fallbackCache;
+        let cachePath = folderCache;
+        if (!fs.existsSync(folderCache)) {
+            try { fs.accessSync(videoDir, fs.constants.W_OK); }
+            catch { cachePath = fallbackCache; }
+        }
         if (!fs.existsSync(cachePath)) return { tmdbID: null, groupID: null, malID: null };
 
         const cacheData = JSON.parse(fs.readFileSync(cachePath, 'utf-8'));
-        const entry = Object.values(cacheData).find(item =>
-            item && item.debugInfo?.cleanTitle === cleanTitle &&
+        const findTitle = title => title && Object.values(cacheData).find(item =>
+            item && item.debugInfo?.cleanTitle === title &&
             (item.idtmdb || extractTmdbIdFromUrl(item.tmdbUrl))
         );
+        const entry = findTitle(cleanTitle) || findTitle(previousTitle);
         if (!entry) return { tmdbID: null, groupID: null, malID: null };
 
         return {
@@ -90,12 +84,10 @@ const selectCachedPosters = (seriesData, config) => {
     return englishPosters;
 };
 
-const EPISODE_PATTERN = /(?:(?:Season|Book|Part)\s*\d+|S\d+)?[\s._-]*(?:Ep(?:isode)?\s*)?0*(\d{1,4})(?=\.|_|\s|\[|$)/i;
-
 const loadTitles = (videoDir) => {
     try {
         const files = fs.readdirSync(videoDir).filter(file =>
-        file.match(/^titles\.txt$/) || file.match(/^titles_s\d+\.txt$/)
+        /^titles(?:_s\d+)?\.txt$/i.test(file)
         );
 
         if (files.length > 1) return { titles: [], titlesFile: null };
@@ -145,11 +137,10 @@ const fetchIdsFromTxt = (videoDir) => {
     }
 };
 
-const fetchTitles = async (filename, filePath) => {
-    const { filenameParse } = await import('@ctrl/video-filename-parser');
+const fetchTitles = async (filename, filePath, parsed) => {
     const videoDir = filePath ? path.dirname(filePath) : '.';
     const { titles, titlesFile } = loadTitles(videoDir);
-    let episode = null;
+
     let forcedSeason = null;
 
     if (titlesFile) {
@@ -157,14 +148,11 @@ const fetchTitles = async (filename, filePath) => {
         if (matchSeason) forcedSeason = parseInt(matchSeason[1], 10);
     }
 
-    const info = filenameParse(filename, true);
-    if (info.episodeNumbers && info.episodeNumbers.length > 0) {
-        episode = parseInt(info.episodeNumbers[0], 10);
-    } else {
-        const match = filename.match(EPISODE_PATTERN);
-        if (match) episode = parseInt(match[1], 10);
-    }
-
+    const base = parsed && !(forcedSeason != null && parsed.episode == null && !parsed.isExtra)
+        ? parsed : await parseMedia(filename, { filePath, forcedSeason });
+    const media = forcedSeason == null || base.isExtra ? base :
+        { ...base, season: forcedSeason, isSpecial: forcedSeason === 0, mediaType: 'tv' };
+    const { episode } = media;
     let localEpisode = null;
     if (episode !== null && !Number.isNaN(episode) && titles.length > 0) {
         localEpisode = titles.find(item => item.episode_number === episode) || null;
@@ -184,11 +172,12 @@ const fetchTitles = async (filename, filePath) => {
     }
 
     return {
+        media,
         episodeTitle: formattedEpisodeTitle,
         releaseDate: localEpisode ? localEpisode.release_date : null,
         forcedSeason,
         debugInfo: {
-            parsedEpisode: Number.isNaN(episode) ? null : episode,
+            parsedEpisode: episode, episodes: media.episodes,
             titlesFile,
             loadedCount: titles.length,
             localEpisodeMatched: Boolean(localEpisode)
@@ -196,61 +185,27 @@ const fetchTitles = async (filename, filePath) => {
     };
 };
 
-const fetchMetadata = async (tmdbID, groupID, malID, actualFilePath, cleanedName) => {
-    const config = JSON.parse(fs.readFileSync(path.join(__dirname, 'config.json'), 'utf-8'));
+const fetchMetadata = async (tmdbID, groupID, malID, actualFilePath, cleanedName, config, signal) => {
+    config ??= JSON.parse(fs.readFileSync(path.join(__dirname, 'config.json'), 'utf-8'));
     const API_TOKEN = getTmdbToken(config);
 
-    const rawTitle = cleanedName.replace(/\.+[a-zA-Z0-9]+$/, "");
-    const fileBasename = actualFilePath ? path.basename(actualFilePath) : cleanedName;
+    const supplied = typeof cleanedName === 'object' ? cleanedName : null;
+    const fileBasename = actualFilePath ? path.basename(actualFilePath) : supplied?.raw || cleanedName;
     const folderPath = actualFilePath ? path.dirname(actualFilePath) : __dirname;
+    const local = supplied?.local || await fetchTitles(fileBasename, actualFilePath,
+        await parseMedia(fileBasename, { filePath: actualFilePath, config }));
+    const parsed = local.media;
+    const { episode, year, title: cleanTitleForSearch, season: parsedSeason } = parsed;
+    const titlesFile = local.debugInfo?.titlesFile;
+    const forcedTvBySeasonFile = local.forcedSeason != null;
+    const season = local.forcedSeason ?? parsedSeason;
+    const isTv = forcedTvBySeasonFile || parsed.mediaType === 'tv';
+    if (parsed.isExtra || !cleanTitleForSearch) return { posters: [], retry: false, source: 'Not Found' };
 
-    const filenameLooksLikeTv = /(?:Season|Book|Part|S\d+E\d+|Episode\s*\d+|Ep\s*\d+|E\d{1,4}|\s-\s*\d{1,4})/i.test(rawTitle);
-    const { season: parsedSeason, episode } = parseSeasonEpisode(rawTitle);
-    let season = parsedSeason;
-
-    const { titlesFile } = loadTitles(folderPath);
-    const forcedTvBySeasonFile = Boolean(
-        titlesFile && /^titles_s\d+\.txt$/i.test(titlesFile)
-    );
-
-    if (titlesFile) {
-        const matchSeason = titlesFile.match(/^titles_s(\d+)\.txt$/);
-        if (matchSeason) season = parseInt(matchSeason[1], 10);
-    }
-
-    const isTv = forcedTvBySeasonFile || filenameLooksLikeTv;
-
-    let year = null;
-    let cleanTitleForSearch = rawTitle.replace(/\[.*?\]/g, '');
-
-    const yearMatch = cleanTitleForSearch.match(/\b(19\d{2}|20\d{2})\b/);
-    if (yearMatch) {
-        year = yearMatch[1];
-        cleanTitleForSearch = cleanTitleForSearch.substring(0, yearMatch.index).trim();
-    }
-
-    cleanTitleForSearch = cleanTitleForSearch
-    .replace(/[_\-\s]+(?:S\d+E\d+|Season|Book|Part|Episode|Ep|E)\s*\d+.*/i, '')
-    .replace(/[_\-\s]*[_\-]+[_\-\d\s]+$/, '')
-    .replace(/S\d+E\d+.*/i, '')
-    .replace(/(?:Season|Book|Part|Episode|Ep)\s*\d+.*/i, '')
-    .replace(/\bE\d{1,4}\b.*/i, '')
-    .replace(/\b(BD|DVD|HD|Dub Indonesia|Dubbed|Dub|Sub|Raw|OVA|ONA|NC|Creditless)\b/gi, '')
-    .replace(/[\._\-\(\)\[\]]/g, ' ')
-    .replace(/\s{2,}/g, ' ')
-    .trim();
-
-    let debugInfo = {
-        cleanTitle: cleanTitleForSearch,
-        year: year,
-        searchedTmdb: false,
-        forcedTvBySeasonFile,
-            titlesFile: titlesFile || null,
-            forcedTvBySeasonFile,
-            forcedSeason: season,
-            parsedSeason,
-            parsedEpisode: episode,
-            apiErrors: []
+    const debugInfo = {
+        cleanTitle: cleanTitleForSearch, year, searchedTmdb: false, titlesFile: titlesFile || null,
+        forcedTvBySeasonFile, forcedSeason: season, parsedSeason, parsedEpisode: episode,
+        episodes: parsed.episodes, parserSource: parsed.source, apiErrors: []
     };
 
     const cacheFilePath1 = path.join(folderPath, 'rpc_cache.json');
@@ -260,9 +215,6 @@ const fetchMetadata = async (tmdbID, groupID, malID, actualFilePath, cleanedName
 
     try {
         fs.accessSync(folderPath, fs.constants.W_OK);
-        if (fs.existsSync(cacheFilePath2)) {
-            try { fs.unlinkSync(cacheFilePath2); } catch (e) {}
-        }
     } catch (err) { targetCachePath = cacheFilePath2; }
 
     let cacheData = {};
@@ -270,10 +222,24 @@ const fetchMetadata = async (tmdbID, groupID, malID, actualFilePath, cleanedName
         if (fs.existsSync(targetCachePath)) cacheData = JSON.parse(fs.readFileSync(targetCachePath, 'utf-8'));
     } catch(e) {}
 
-    const currentConfigState = `${config.dont}-GRP:${!!groupID}-TVFILE:${forcedTvBySeasonFile}`;
+    function saveCache() {
+        if (signal?.aborted) return;
+        try {
+            fs.writeFileSync(targetCachePath, JSON.stringify(cacheData, null, 4));
+        } catch (err) {
+            console.warn('Metadata cache write failed', err.code);
+        }
+    }
+
+    const currentConfigState = `${config.dont}-GRP:${groupID || 'false'}-TVFILE:${forcedTvBySeasonFile}`;
     // The human-readable clean title is the persistent cache key. idtmdb is
     // stored inside the entry and remains the authoritative metadata ID.
     let cacheKey = cleanTitleForSearch;
+    if (!Object.hasOwn(cacheData, cacheKey) && parsed.legacyTitle &&
+        Object.hasOwn(cacheData, parsed.legacyTitle) && tmdbID &&
+        String(cacheData[parsed.legacyTitle]?.idtmdb) === String(tmdbID)) {
+        cacheKey = parsed.legacyTitle;
+    }
     const targetSeason = season !== null ? season : 1;
     const epKey = groupID ? `GROUP_S${targetSeason}E${episode}` : `S${targetSeason}E${episode}`;
 
@@ -298,7 +264,7 @@ const fetchMetadata = async (tmdbID, groupID, malID, actualFilePath, cleanedName
             if (!current.group && legacy.group) current.group = legacy.group;
         }
         delete cacheData[legacyIdKey];
-        try { fs.writeFileSync(targetCachePath, JSON.stringify(cacheData, null, 4)); } catch (_) {}
+        saveCache();
     }
 
     const ensureCachedIdFields = (seriesData, seasonNum) => {
@@ -324,20 +290,11 @@ const fetchMetadata = async (tmdbID, groupID, malID, actualFilePath, cleanedName
     // 1) force TV + the season number from its filename;
     // 2) when it contains a valid matching row, use that row as the local
     //    episode title/date. An existing-but-empty file falls back to TMDb.
-    let localEpisodeTitle = null;
-    let localEpisodeReleaseDate = null;
-    let localEpisodeMatched = false;
-    try {
-        const titleResult = await fetchTitles(fileBasename, actualFilePath);
-        localEpisodeTitle = titleResult.episodeTitle || null;
-        localEpisodeReleaseDate = titleResult.releaseDate || null;
-        localEpisodeMatched = Boolean(titleResult.debugInfo?.localEpisodeMatched);
-        if (titleResult.debugInfo) {
-            debugInfo.titlesFile = titleResult.debugInfo.titlesFile || null;
-            debugInfo.loadedTitleCount = titleResult.debugInfo.loadedCount || 0;
-            debugInfo.localEpisodeMatched = localEpisodeMatched;
-        }
-    } catch (e) {}
+    const localEpisodeTitle = local.episodeTitle || null;
+    const localEpisodeReleaseDate = local.releaseDate || null;
+    const localEpisodeMatched = Boolean(local.debugInfo?.localEpisodeMatched);
+    debugInfo.loadedTitleCount = local.debugInfo?.loadedCount || 0;
+    debugInfo.localEpisodeMatched = localEpisodeMatched;
 
     const resolveTitleAndUrl = (cData, seasonNum) => {
         const seasonOverride = cData.seasonTitles && cData.seasonTitles[seasonNum];
@@ -352,8 +309,8 @@ const fetchMetadata = async (tmdbID, groupID, malID, actualFilePath, cleanedName
                 if (seasonOverride.idMal) {
                     url = `https://myanimelist.net/anime/${seasonOverride.idMal}`;
                 }
-            } else if (cData.romajiTitle) {
-                title = cData.romajiTitle;
+            } else if (safeAlternative(cData.romajiTitle)) {
+                title = safeAlternative(cData.romajiTitle);
                 sourceDebug = 'tmdb alt';
             }
         }
@@ -361,6 +318,8 @@ const fetchMetadata = async (tmdbID, groupID, malID, actualFilePath, cleanedName
         return { title, url, sourceDebug };
     };
 
+    // Filename-only entries predate splitting and describe the first episode.
+    const useLegacyEpisode = !parsed.multiEpisode || episode === parsed.episodes[0];
     const resolveCachedEpisode = (seriesData) => {
         if (!seriesData || !seriesData.episodes || episode === null || episode === undefined || Number.isNaN(episode)) return null;
 
@@ -371,7 +330,7 @@ const fetchMetadata = async (tmdbID, groupID, malID, actualFilePath, cleanedName
         // Prefer the stable season/episode key. Older versions stored the
         // episode data under the filename, so keep that as a compatibility fallback.
         if (episodes[canonicalKey]) return episodes[canonicalKey];
-        if (episodes[legacyKey]) return episodes[legacyKey];
+        if (useLegacyEpisode && episodes[legacyKey]) return episodes[legacyKey];
         return null;
     };
 
@@ -380,12 +339,19 @@ const fetchMetadata = async (tmdbID, groupID, malID, actualFilePath, cleanedName
         if (!seriesData.episodes[epKey]) {
             seriesData.episodes[epKey] = epData;
         }
-        if (fileBasename !== epKey && seriesData.episodes[fileBasename]) {
+        if (useLegacyEpisode && fileBasename !== epKey && seriesData.episodes[fileBasename]) {
             delete seriesData.episodes[fileBasename];
         }
     };
 
     const cachedTmdbId = cacheData[cacheKey]?.idtmdb || extractTmdbIdFromUrl(cacheData[cacheKey]?.tmdbUrl);
+    // Old versions persisted empty search results as successful movie hits.
+    if (!cachedTmdbId && cacheData[cacheKey]?.source === 'Not Found') delete cacheData[cacheKey];
+    const previous = cacheData[cacheKey];
+    if (groupID && previous?.group === groupID &&
+        previous.configState === currentConfigState.replace('GRP:' + groupID, 'GRP:true')) {
+        previous.configState = currentConfigState;
+    }
     const cacheMatchesRequestedTmdbId = !tmdbID || String(cachedTmdbId || '') === String(tmdbID);
     if (cacheData[cacheKey] && cacheMatchesRequestedTmdbId && cacheData[cacheKey].configState === currentConfigState && cacheData[cacheKey].posterCacheVersion === POSTER_CACHE_VERSION) {
         const seriesData = cacheData[cacheKey];
@@ -396,7 +362,7 @@ const fetchMetadata = async (tmdbID, groupID, malID, actualFilePath, cleanedName
         // =========================================================
         let seasonOverride = seriesData.seasonTitles && seriesData.seasonTitles[targetSeason];
         if (config.romajiTitle && malID && (!seasonOverride || seasonOverride.idMal !== Number(malID) || seasonOverride.source !== 'mal.txt')) {
-            const malResult = await fetchAnilistTitleByMalId(malID);
+            const malResult = await fetchAnilistTitleByMalId(malID, signal);
             if (malResult.title) {
                 if (!seriesData.seasonTitles) seriesData.seasonTitles = {};
                 seriesData.seasonTitles[targetSeason] = {
@@ -406,25 +372,24 @@ const fetchMetadata = async (tmdbID, groupID, malID, actualFilePath, cleanedName
                 };
                 seasonOverride = seriesData.seasonTitles[targetSeason];
                 seriesData.idmal = malResult.idMal || null;
-                try { fs.writeFileSync(targetCachePath, JSON.stringify(cacheData, null, 4)); } catch (e) {}
+                saveCache();
+            } else if (malResult.error) {
+                debugInfo.apiErrors.push(`AniList MAL lookup: ${malResult.error}`);
             }
         }
-        if (config.romajiTitle && !malID && (!seasonOverride || !seasonOverride.title)) {
+        if (config.romajiTitle && !malID && !seasonOverride?.title &&
+            (!seriesData.originalLanguage || seriesData.originalLanguage === 'ja' || seriesData.animeHint || seriesData.romajiTitle) &&
+            (!isTv || resolveCachedEpisode(seriesData))) {
             const ep1Key = groupID ? `GROUP_S${targetSeason}E1` : `S${targetSeason}E1`;
             let ep1Data = seriesData.episodes ? seriesData.episodes[ep1Key] : null;
-            if (!ep1Data && seriesData.episodes) ep1Data = Object.values(seriesData.episodes)[0];
-
-            const dateStr = ep1Data ? ep1Data.tmdbReleaseDate : seriesData.mainReleaseDate;
-            let targetDate = null;
-            if (dateStr) {
-                const dateObj = new Date(dateStr);
-                if (!isNaN(dateObj.getTime())) {
-                    targetDate = `${dateObj.getFullYear()}-${String(dateObj.getMonth() + 1).padStart(2,'0')}-${String(dateObj.getDate()).padStart(2,'0')}`;
-                }
-            }
-
+            const dateStr = ep1Data?.tmdbReleaseDate ||
+                (!isTv || targetSeason === 1 && !groupID ? seriesData.mainReleaseDate : null);
+            const timestamp = dateStr && Date.parse(dateStr + (/^\d{4}-/.test(dateStr) ? '' : ' UTC'));
+            const targetDate = timestamp && Number.isFinite(timestamp) ? new Date(timestamp).toISOString().slice(0, 10) : null;
             const anilistQuery = cleanTitleForAnilist(cleanTitleForSearch);
-            const { title, idMal, matchMode } = await fetchAnilistTitle(anilistQuery, targetDate, targetSeason);
+            const { title, idMal, matchMode, error } = await fetchAnilistTitle(anilistQuery, targetDate,
+                targetSeason, signal, isTv ? 'tv' : 'movie', seriesData.showTitle);
+            if (error) debugInfo.apiErrors.push(`AniList: ${error}`);
 
             if (title) {
                 if (!seriesData.seasonTitles) seriesData.seasonTitles = {};
@@ -434,9 +399,10 @@ const fetchMetadata = async (tmdbID, groupID, malID, actualFilePath, cleanedName
                     source: 'anilist',
                     matchMode: matchMode || 'date-exact'
                 };
+                seasonOverride = seriesData.seasonTitles[targetSeason];
                 seriesData.idmal = idMal || null;
 
-                try { fs.writeFileSync(targetCachePath, JSON.stringify(cacheData, null, 4)); } catch (e) {}
+                saveCache();
             }
         }
 
@@ -446,7 +412,7 @@ const fetchMetadata = async (tmdbID, groupID, malID, actualFilePath, cleanedName
             cacheIdsChanged = true;
         }
         if (cacheIdsChanged) {
-            try { fs.writeFileSync(targetCachePath, JSON.stringify(cacheData, null, 4)); } catch (e) {}
+            saveCache();
         }
 
         const resolved = resolveTitleAndUrl(seriesData, targetSeason);
@@ -469,7 +435,7 @@ const fetchMetadata = async (tmdbID, groupID, malID, actualFilePath, cleanedName
                 tmdbReleaseDate: localEpisodeMatched ? localEpisodeReleaseDate : (epData ? epData.tmdbReleaseDate : (seriesData.mainReleaseDate || null)),
                 tmdbTagline: seriesData.tagline || null,
                 source: `[CACHE] ` + (epData ? epData.source : seriesData.source || 'TMDb'),
-                retry: false, debugInfo: seriesData.debugInfo
+                retry: false, debugInfo: { ...seriesData.debugInfo, ...debugInfo }
             };
         }
     }
@@ -545,6 +511,8 @@ const fetchMetadata = async (tmdbID, groupID, malID, actualFilePath, cleanedName
                 if (result.tmdbUrl) cacheData[cacheKey].tmdbUrl = result.tmdbUrl;
             }
 
+            if (result.romajiTitle) cacheData[cacheKey].romajiTitle = result.romajiTitle;
+            if (result.animeHint) cacheData[cacheKey].animeHint = true;
             // Record the IDs that resolved successfully for this cache entry.
             // A failed or unused resolver is represented explicitly as null.
             cacheData[cacheKey].idtmdb = result.idtmdb || extractTmdbIdFromUrl(result.tmdbUrl) || null;
@@ -566,7 +534,7 @@ const fetchMetadata = async (tmdbID, groupID, malID, actualFilePath, cleanedName
                 cacheData[cacheKey].seasonTitles[targetSeason] = {
                     title: result.anilistTitle,
                     idMal: result.anilistIdMal,
-                    source: 'anilist',
+                    source: result.anilistMatchMode === 'mal.txt' ? 'mal.txt' : 'anilist',
                     matchMode: result.anilistMatchMode || 'date-exact'
                 };
             }
@@ -574,7 +542,7 @@ const fetchMetadata = async (tmdbID, groupID, malID, actualFilePath, cleanedName
             let currentEpData = null;
             if (cacheData[cacheKey].episodes[epKey]) {
                 currentEpData = cacheData[cacheKey].episodes[epKey];
-            } else if (cacheData[cacheKey].episodes[fileBasename]) {
+            } else if (useLegacyEpisode && cacheData[cacheKey].episodes[fileBasename]) {
                 // Migrate legacy filename-keyed episode data to the stable key.
                 currentEpData = cacheData[cacheKey].episodes[fileBasename];
                 cacheData[cacheKey].episodes[epKey] = currentEpData;
@@ -599,27 +567,36 @@ const fetchMetadata = async (tmdbID, groupID, malID, actualFilePath, cleanedName
             result.tmdbReleaseDate = localEpisodeMatched ? localEpisodeReleaseDate : (currentEpData ? currentEpData.tmdbReleaseDate : cacheData[cacheKey].mainReleaseDate);
             result.tmdbTagline = cacheData[cacheKey].tagline;
 
-            try { fs.writeFileSync(targetCachePath, JSON.stringify(cacheData, null, 4)); } catch (err) {}
+            saveCache();
         }
         return result;
     };
+
+    function saveDetails(details, type, id, source) {
+        return saveCacheAndReturn({
+            ...details,
+            tmdbUrl: `https://www.themoviedb.org/${type}/${id}`,
+            idtmdb: id, idmal: details.anilistIdMal, group: details.usedGroupID,
+            retry: false, source, debugInfo
+        });
+    }
 
     try {
         const checkTmdbId = async (id, sourceName, isTvCheck) => {
             const primaryType = forcedTvBySeasonFile ? 'tv' : (isTvCheck ? 'tv' : 'movie');
             const fallbackType = forcedTvBySeasonFile ? null : (isTvCheck ? 'movie' : 'tv');
             try {
-                await tmdbGet(`https://api.themoviedb.org/3/${primaryType}/${id}`, { headers: { Authorization: `Bearer ${API_TOKEN}` }, timeout: 5000 });
-                const details = await fetchTmdbDetails(id, primaryType, config, season, episode, groupID, malID, API_TOKEN, cleanTitleForSearch, debugInfo);
-                if (details) return saveCacheAndReturn({ posters: details.posters, postersEnglish: details.postersEnglish, postersJa: details.postersJa, originalLanguage: details.originalLanguage, showTitle: details.showTitle, romajiTitle: details.romajiTitle, anilistTitle: details.anilistTitle, anilistIdMal: details.anilistIdMal, anilistMatchMode: details.anilistMatchMode, fetchedEpisodes: details.fetchedEpisodes, tmdbUrl: `https://www.themoviedb.org/${primaryType}/${id}`, idtmdb: id, idmal: details.anilistIdMal, group: details.usedGroupID, tagline: details.tagline, mainReleaseDate: details.mainReleaseDate, retry: false, source: sourceName, debugInfo });
+                await tmdbGet(`https://api.themoviedb.org/3/${primaryType}/${id}`, { headers: { Authorization: `Bearer ${API_TOKEN}` }, signal, timeout: 5000 });
+                const details = await fetchTmdbDetails(id, primaryType, config, season, episode, groupID, malID, API_TOKEN, cleanTitleForSearch, debugInfo, signal);
+                if (details) return saveDetails(details, primaryType, id, sourceName);
             } catch (e) {
                 const isNotFound = e.response && e.response.status === 404;
                 if (!isNotFound) debugInfo.apiErrors.push(`TMDb ID lookup (${primaryType}): ${e.code || e.message}`);
                 if (fallbackType) {
                     try {
-                        await tmdbGet(`https://api.themoviedb.org/3/${fallbackType}/${id}`, { headers: { Authorization: `Bearer ${API_TOKEN}` }, timeout: 5000 });
-                        const details = await fetchTmdbDetails(id, fallbackType, config, season, episode, groupID, malID, API_TOKEN, cleanTitleForSearch, debugInfo);
-                        if (details) return saveCacheAndReturn({ posters: details.posters, postersEnglish: details.postersEnglish, postersJa: details.postersJa, originalLanguage: details.originalLanguage, showTitle: details.showTitle, romajiTitle: details.romajiTitle, anilistTitle: details.anilistTitle, anilistIdMal: details.anilistIdMal, anilistMatchMode: details.anilistMatchMode, fetchedEpisodes: details.fetchedEpisodes, tmdbUrl: `https://www.themoviedb.org/${fallbackType}/${id}`, idtmdb: id, idmal: details.anilistIdMal, group: details.usedGroupID, tagline: details.tagline, mainReleaseDate: details.mainReleaseDate, retry: false, source: sourceName + ` (Fallback to ${fallbackType.toUpperCase()})`, debugInfo });
+                        await tmdbGet(`https://api.themoviedb.org/3/${fallbackType}/${id}`, { headers: { Authorization: `Bearer ${API_TOKEN}` }, signal, timeout: 5000 });
+                        const details = await fetchTmdbDetails(id, fallbackType, config, season, episode, groupID, malID, API_TOKEN, cleanTitleForSearch, debugInfo, signal);
+                        if (details) return saveDetails(details, fallbackType, id, sourceName + ` (Fallback to ${fallbackType.toUpperCase()})`);
                     } catch (err) {
                         const fallbackNotFound = err.response && err.response.status === 404;
                         if (!fallbackNotFound) debugInfo.apiErrors.push(`TMDb ID lookup (${fallbackType}): ${err.code || err.message}`);
@@ -638,18 +615,39 @@ const fetchMetadata = async (tmdbID, groupID, malID, actualFilePath, cleanedName
             if (result) return result;
         }
 
-        if (cleanTitleForSearch) {
+        if (cleanTitleForSearch && API_TOKEN) {
             const primaryType = forcedTvBySeasonFile ? "tv" : (isTv ? "tv" : "movie");
             const fallbackType = forcedTvBySeasonFile ? null : (isTv ? "movie" : "tv");
             debugInfo.searchedTmdb = true;
 
+            const seen = new Set();
             const runCascadeSearch = async (titleToSearch) => {
                 const attemptSearch = async (searchType, searchYear) => {
+                    const key = JSON.stringify([titleToSearch, searchType, searchYear]);
+                    if (seen.has(key) || seen.size >= 12) return null;
+                    seen.add(key);
+                    signal?.throwIfAborted();
                     let url = `https://api.themoviedb.org/3/search/${searchType}?query=${encodeURIComponent(titleToSearch)}&language=en-US&page=1`;
                     if (searchYear) url += searchType === 'movie' ? `&primary_release_year=${searchYear}` : `&first_air_date_year=${searchYear}`;
                     if (config.dont === 'nah') url += '&include_adult=true';
-                    const res = await tmdbGet(url, { headers: { Authorization: `Bearer ${API_TOKEN}` }, timeout: 8000 });
-                    return res.data.results?.[0];
+                    const res = await tmdbGet(url, { headers: { Authorization: `Bearer ${API_TOKEN}` }, signal, timeout: 8000 });
+                    const rows = res.data.results || [];
+                    const options = { query: titleToSearch, year, type: searchType, preferred: primaryType, season };
+                    let match = rankTmdb(rows, options);
+                    // TMDb can match a localized title without returning that alias in the search row.
+                    if (!match.media && !match.ambiguous && rows.length && !debugInfo.aliasChecks) {
+                        for (const row of rows.filter(r => r.original_language === 'ja').slice(0, 2)) {
+                            debugInfo.aliasChecks = (debugInfo.aliasChecks || 0) + 1;
+                            const response = await tmdbGet(`https://api.themoviedb.org/3/${searchType}/${row.id}/alternative_titles`,
+                                { headers: { Authorization: `Bearer ${API_TOKEN}` }, signal, timeout: 5000 });
+                            row.aliases = (response.data.results || response.data.titles || []).map(a => a.title);
+                        }
+                        match = rankTmdb(rows, options);
+                    }
+                    debugInfo.searchCount = seen.size;
+                    debugInfo.matchScore = match.score;
+                    if (match.ambiguous) debugInfo.apiErrors.push(`Ambiguous TMDb candidates for "${titleToSearch}"`);
+                    return match.media;
                 };
 
                 let media = await attemptSearch(primaryType, year);
@@ -694,7 +692,7 @@ const fetchMetadata = async (tmdbID, groupID, malID, actualFilePath, cleanedName
                     }
                 }
 
-                if (!media) {
+                if (!media && isTv) {
                     let noTrailingNumber = currentTitle
                     .replace(/\s+(?:\d{1,3}|[IVX]+)$/ig, '')
                     .trim();
@@ -707,11 +705,32 @@ const fetchMetadata = async (tmdbID, groupID, malID, actualFilePath, cleanedName
                     }
                 }
 
+                // Romanized Japanese titles may spell the particle を as o or wo.
+                // Keep the original cache key and try the alternate only on a miss.
+                const alternate = currentTitle.replace(/ (wo|o)(?=[!?.,: ]|$)/gi,
+                    (_, particle) => particle.length === 1 ? ' wo' : ' o');
+                if (!media && alternate !== currentTitle) {
+                    debugInfo.apiErrors.push(`No results for "${currentTitle}". Retrying alternate spelling -> "${alternate}".`);
+                    ({ media, usedType } = await runCascadeSearch(alternate));
+                }
+
+                if (!media && config.romajiTitle && !signal?.aborted) {
+                    for (const search of animeQueries(cleanTitleForSearch)) {
+                        const aliases = chooseAliases(await searchAnime(search, signal), cleanTitleForSearch,
+                            primaryType, season, year);
+                        for (const alias of aliases) {
+                            debugInfo.apiErrors.push(`No results for "${cleanTitleForSearch}". Trying AniList alias "${alias}".`);
+                            ({ media, usedType } = await runCascadeSearch(alias));
+                            if (media) break;
+                        }
+                        if (aliases.length) break;
+                    }
+                }
                 if (media) {
-                    const details = await fetchTmdbDetails(media.id, usedType, config, season, episode, groupID, malID, API_TOKEN, cleanTitleForSearch, debugInfo);
+                    const details = await fetchTmdbDetails(media.id, usedType, config, season, episode, groupID, malID, API_TOKEN, cleanTitleForSearch, debugInfo, signal);
                     if (details) {
                         const sourceMsg = forcedTvBySeasonFile ? `TMDb (AutoPoster - TV via titles_sX.txt)` : `TMDb (AutoPoster - ${usedType.toUpperCase()})`;
-                        return saveCacheAndReturn({ posters: details.posters, postersEnglish: details.postersEnglish, postersJa: details.postersJa, originalLanguage: details.originalLanguage, showTitle: details.showTitle, romajiTitle: details.romajiTitle, anilistTitle: details.anilistTitle, anilistIdMal: details.anilistIdMal, anilistMatchMode: details.anilistMatchMode, fetchedEpisodes: details.fetchedEpisodes, tmdbUrl: `https://www.themoviedb.org/${usedType}/${media.id}`, idtmdb: media.id, idmal: details.anilistIdMal, group: details.usedGroupID, tagline: details.tagline, mainReleaseDate: details.mainReleaseDate, retry: false, source: sourceMsg, debugInfo });
+                        return saveDetails(details, usedType, media.id, sourceMsg);
                     }
                 }
             } catch(err) {
@@ -719,7 +738,7 @@ const fetchMetadata = async (tmdbID, groupID, malID, actualFilePath, cleanedName
             }
         }
 
-        return saveCacheAndReturn({ posters: [], postersEnglish: [], postersJa: [], originalLanguage: null, showTitle: null, romajiTitle: null, anilistTitle: null, fetchedEpisodes: null, mediaUrl: null, titleSourceDebug: 'none', retry: false, source: 'Not Found', debugInfo });
+        return { posters: [], postersEnglish: [], postersJa: [], originalLanguage: null, showTitle: null, romajiTitle: null, anilistTitle: null, fetchedEpisodes: null, mediaUrl: null, titleSourceDebug: 'none', retry: false, source: 'Not Found', debugInfo };
     } catch (err) {
         debugInfo.apiErrors.push(`Unexpected: ${err.code || err.message}`);
         return { posters: [], showTitle: null, romajiTitle: null, anilistTitle: null, fetchedEpisodes: null, mediaUrl: null, titleSourceDebug: 'none', retry: true, source: 'Error', debugInfo };

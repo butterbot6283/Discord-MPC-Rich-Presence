@@ -3,6 +3,7 @@
     "tmdb_id": "",
     "customText": "",
     "customBigText": "",
+    "portraitPoster": false,
     "autoPoster": false,
     "autoEpisode": false,
     "autoDate": false,

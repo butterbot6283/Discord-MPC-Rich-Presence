@@ -5,6 +5,7 @@ const { execFile } = require('child_process');
 const execFilePromise = util.promisify(execFile);
 const { fetchIdsFromTxt, fetchCachedIds } = require('./metadata');
 const { cleanName } = require('./utils');
+const { parseMedia } = require('./parser');
 
 let lastFilePath = null;
 let cachedMetadata = null;
@@ -23,6 +24,7 @@ const MPC_APPEARANCES = {
 const DEFAULT_PLAYER_APPEARANCE = MPC_APPEARANCES['MPC-HC'];
 
 const resetMpcCache = () => {
+    refreshTxtMetadata(null);
     lastFilePath = null;
     cachedMetadata = null;
     cachedPlayerAppearance = null;
@@ -76,13 +78,24 @@ async function getPlayerAppearance() {
     }
 }
 
+function playbackSeconds(html, field, fallback) {
+    const get = id => html.match(new RegExp(`<p\\s+id=["']${id}["']\\s*>([^<]*)<`, 'i'))?.[1].trim();
+    const value = get(field);
+    if (/^\d+$/.test(value)) return Number(value) / 1000;
+    const clock = get(field + 'string') || value || fallback;
+    if (!/^\d+:[0-5]\d:[0-5]\d$/.test(clock)) return 0;
+    return clock.split(':').reduce((total, n) => total * 60 + Number(n), 0);
+}
+
 const getMpcStatus = async (config) => {
     try {
         const [response, playerAppearance] = await Promise.all([
-            axios.get('http://127.0.0.1:13579/variables.html'),
-                                                               getPlayerAppearance(),
+            axios.get('http://127.0.0.1:13579/variables.html', { timeout: 3000 })
+                .then(({ data }) => ({ data, sampledAt: Date.now() })),
+            getPlayerAppearance(),
         ]);
         const data = response.data;
+        const rate = Number(data.match(/<p\s+id=["'](?:playbackrate|playbackspeed|speed|rate)["']\s*>\s*([\d.]+)x?\s*</i)?.[1]);
         const fileNameMatch = data.match(/<p id="file">(.+?)<\/p>/);
         let rawFileName = fileNameMatch ? fileNameMatch[1].trim() : 'Unknown File';
         const cleanedFileName = cleanName(rawFileName, config);
@@ -91,6 +104,7 @@ const getMpcStatus = async (config) => {
 
         let ids = { tmdbID: null, groupID: null, malID: null };
         let debugIds = { txt: { tmdb: null, group: null, mal: null }, cache: { tmdb: null, group: null, mal: null }, config: { tmdb: config.tmdb_id } };
+        let parsed;
         let movieName = null;
         let isFallback = false;
 
@@ -117,14 +131,21 @@ const getMpcStatus = async (config) => {
 
             const videoDir = path.dirname(filePath);
             const txtIds = getTxtMetadata(videoDir);
-            const cacheIds = fetchCachedIds(videoDir, cleanedFileName);
-            ids.tmdbID = txtIds.tmdbID || cacheIds.tmdbID || null;
+            const probe = cachedMetadata;
+            const key = JSON.stringify([rawFileName, config.cleanFilename, config.cleanRegex]);
+            if (probe.parseKey !== key) {
+                probe.parsed = await parseMedia(rawFileName, { filePath, config, embeddedTitle: probe.metaTitle });
+                probe.parseKey = key;
+            }
+            parsed = probe.parsed;
+            const cacheIds = fetchCachedIds(videoDir, parsed);
+            ids.tmdbID = txtIds.tmdbID || config.tmdb_id?.trim() || cacheIds.tmdbID || null;
             ids.groupID = txtIds.groupID || cacheIds.groupID || null;
-            ids.malID = txtIds.malID || cacheIds.malID || null;
+            // A cached MAL ID belongs to a particular season, never a manual override.
+            ids.malID = txtIds.malID || null;
             debugIds.txt = { tmdb: txtIds.tmdbID, group: txtIds.groupID, mal: txtIds.malID };
             debugIds.cache = { tmdb: cacheIds.tmdbID, group: cacheIds.groupID, mal: cacheIds.malID };
 
-            if (!ids.tmdbID) ids.tmdbID = config.tmdb_id?.trim() || null;
 
             const metaTitle = cachedMetadata && !cachedMetadata.isError ? cachedMetadata.metaTitle : null;
             if (config.customText && config.customText.trim()) movieName = config.customText;
@@ -136,20 +157,20 @@ const getMpcStatus = async (config) => {
         }
 
         const cleanedMovieName = cleanName(movieName, config);
-        const currentTimeMatch = data.match(/(\d{2}:\d{2}:\d{2})/g);
-        const currentTime = currentTimeMatch ? currentTimeMatch[0] : '00:00:00';
-        const totalTime = currentTimeMatch ? currentTimeMatch[1] : '00:00:00';
-        const convertTimeToSec = (time) => { const parts = time.split(':').map(Number); return parts[0]*3600 + parts[1]*60 + parts[2]; };
+        const clocks = /id=["'](?:position|duration)(?:string)?["']/i.test(data)
+            ? [] : data.match(/\b\d+:[0-5]\d:[0-5]\d\b/g) || [];
         const ffprobeStatus = cachedMetadata && cachedMetadata.isError ? { failed: true, errorType: cachedMetadata.errorType || 'other' } : { failed: false };
 
         return {
             rawFileName, fileName: cleanedFileName, title: cleanedMovieName,
-            position: convertTimeToSec(currentTime), duration: convertTimeToSec(totalTime),
+            sampledAt: response.sampledAt, playbackRate: Number.isFinite(rate) && rate > 0 ? rate : 1,
+            position: playbackSeconds(data, 'position', clocks[0]),
+            duration: playbackSeconds(data, 'duration', clocks[1]),
             isPlaying: /<p id="state">2<\/p>/.test(data),
             isPaused: /<p id="state">1<\/p>/.test(data),
             isStopped: /<p id="state">(?:0|-1)<\/p>/.test(data),
             tmdbID: ids.tmdbID, groupID: ids.groupID, malID: ids.malID,
-            debugIds, isFallback, filePath, ffprobeStatus,
+            debugIds, isFallback, filePath, ffprobeStatus, parsed,
             playerAppearance
         };
     } catch (error) {

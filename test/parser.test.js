@@ -5,6 +5,10 @@ const { parseMedia } = require('../parser');
 const { fetchMetadata } = require('../metadata');
 
 const cases = [
+    ['01 - Mushoku Tensei： Jobless Reincarnation Season 3 - Episode 01 [Bahasa Indonesia].mkv',
+        'Mushoku Tensei: Jobless Reincarnation', 3, [1]],
+    ['12 - Example： Story Season 3 - Episode 12 [Bahasa Indonesia].mkv', 'Example: Story', 3, [12]],
+    ['86 - Eighty Six Season 1 - Episode 02.mkv', '86 - Eighty Six', 1, [2]],
     ['[Group] Show - 005.mkv', 'Show', 1, [5]],
     ['[Group] Show 05v2 [720p].mkv', 'Show', 1, [5]],
     ['Series.S00E05.mkv', 'Series', 0, [5]],

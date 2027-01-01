@@ -5,9 +5,6 @@
   "main": "index.js",
   "scripts": {
     "test": "node test/stability.test.js && node test/parser.test.js && node test/portrait.test.js && node test/resolver.test.js && node test/efficiency.test.js",
-    "benchmark:performance": "node benchmark-performance.js",
-    "benchmark:metadata": "node benchmark-metadata.js",
-    "benchmark:parser": "node benchmark.js",
     "start": "pm2 start index.js --name index",
     "stop": "pm2 stop index && pm2 delete index",
     "list": "pm2 list"

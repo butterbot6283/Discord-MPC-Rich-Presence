@@ -101,12 +101,21 @@ test('drift accumulates from the last send, seeks, duration and path force updat
     assert.equal(events.length, 6);
 });
 
-test('rate, paused seek, resume, idle and reconnect', async () => {
-    await poll({ playbackRate: 2 });
-    now += 5000;
-    await poll({ playbackRate: 2, position: 20 });
-    assert.equal(events.length, 1);
-    assert.equal(events[0].endTimestamp - events[0].startTimestamp, 50000);
+test('speed changes preserve duration and correct position every five seconds', async () => {
+    let position = 10;
+    await poll({ playbackRate: 1, position });
+    for (const playbackRate of [2, 2, 1.25, 1.25, 0.75, 0.75, 1]) {
+        now += 5000;
+        position += 5 * playbackRate;
+        await poll({ playbackRate, position });
+        const { startTimestamp, endTimestamp } = events.at(-1);
+        assert.equal(now - startTimestamp, position * 1000);
+        assert.equal(endTimestamp - startTimestamp, 100000);
+    }
+});
+
+test('paused seek, resume, idle and reconnect', async () => {
+    await poll();
     await poll(pause);
     await poll(pause);
     await poll({ ...pause, position: 15 });
@@ -160,4 +169,17 @@ test('MPC numeric fields preserve subsecond boundaries and positive rate', async
         '<p id="position">49999</p><p id="duration">100000</p><p id="speed">1.5x</p>' }));
     const s = await require('../mpc').getMpcStatus({});
     assert.deepEqual([s.position, s.duration, s.playbackRate], [49.999, 100, 1.5]);
+});
+
+test('fast playback limits routine corrections without suppressing seeks', async () => {
+    for (let i = 0; i < 6; i++) {
+        await poll({ playbackRate: 2, position: 2 * i });
+        now += 1000;
+    }
+    assert.equal(events.length, 5);
+    await poll({ playbackRate: 2, position: 29 });
+    assert.equal(events.length, 6);
+    now += 21000;
+    await poll({ playbackRate: 2, position: 71, duration: 200 });
+    assert.equal(events.length, 7);
 });

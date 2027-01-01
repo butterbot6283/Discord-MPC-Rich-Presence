@@ -246,3 +246,26 @@ test('a cached movie miss permits a romaji retry and a new positive cache hit', 
     assert.equal((await lookupMovie()).showTitle, 'Legend of Crimson');
     assert.equal(requests, count);
 });
+
+test('MPC polling stays at five seconds across playback speeds, pause, stop and offline', async t => {
+    const { start } = require('../index');
+    let interval, ms, next;
+    t.mock.method(global, 'setInterval', (fn, delay) => { interval = fn; ms = delay; return 1; });
+    t.mock.method(global, 'clearInterval', () => {});
+    t.mock.method(mpc, 'getMpcStatus', async () => next);
+    t.mock.method(presence, 'handleStatus', async () => {});
+    class Client extends EventEmitter {
+        user = client.user;
+        async login() { this.emit('ready'); }
+        async destroy() {}
+    }
+    const stop = start(Client);
+    await tick();
+    const states = [1, 2, 1.25, null, 0.75].map(playbackRate => ({ playbackRate, isPlaying: true }));
+    for (next of [...states, { isPaused: true }, { isStopped: true }, { isOffline: true }]) {
+        interval();
+        await tick();
+        assert.equal(ms, 5000);
+    }
+    await stop();
+});

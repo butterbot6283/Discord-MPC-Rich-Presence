@@ -72,9 +72,9 @@ function buildPayload(mpcStatus, showTitle, fetchedEpisodeTitle, fetchedReleaseD
         startTimestamp = pausedStartTimestamp;
         endTimestamp = pausedEndTimestamp;
     } else {
-        const secondsToMs = 1000 / (mpcStatus.playbackRate || 1);
-        startTimestamp = Math.round((mpcStatus.sampledAt ?? Date.now()) - mpcStatus.position * secondsToMs);
-        endTimestamp = startTimestamp + Math.round(mpcStatus.duration * secondsToMs);
+        // Discord displays media time, including at non-standard playback speeds.
+        startTimestamp = Math.round((mpcStatus.sampledAt ?? Date.now()) - mpcStatus.position * 1000);
+        endTimestamp = startTimestamp + Math.round(mpcStatus.duration * 1000);
     }
 
     let nameText, detailsText, statusType;

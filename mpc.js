@@ -163,7 +163,7 @@ const getMpcStatus = async (config) => {
 
         return {
             rawFileName, fileName: cleanedFileName, title: cleanedMovieName,
-            sampledAt: response.sampledAt, playbackRate: Number.isFinite(rate) && rate > 0 ? rate : 1,
+            sampledAt: response.sampledAt, playbackRate: Number.isFinite(rate) && rate > 0 ? rate : null,
             position: playbackSeconds(data, 'position', clocks[0]),
             duration: playbackSeconds(data, 'duration', clocks[1]),
             isPlaying: /<p id="state">2<\/p>/.test(data),

@@ -71,6 +71,13 @@ async function parseMedia(raw, { filePath, embeddedTitle, config = {}, forcedSea
     let prefix;
     if (explicit) prefix = tidy(plain.slice(0, explicit.index).replace(/\[$/, ''));
     else if (epTag) prefix = tidy(plain.slice(0, epTag.index));
+    // Downloads can repeat the episode number before the series title.
+    // Only remove a matching index, preserving numbers that belong to titles.
+    if (prefix && (explicit || epTag)) {
+        const index = prefix.match(/^(\d{1,4})\s+-\s+(.+)$/);
+        if (index && Number(index[1]) === episode) prefix = index[2];
+        prefix = prefix.replace(/：/g, ':');
+    }
     if (episode == null && embedded) {
         episode = +embedded[3];
         season ??= +(embedded[1] || embedded[2]);

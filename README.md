@@ -11,25 +11,7 @@ It can:
 - cache API results locally
 - reload `config.json` and folder metadata without restarting the player
 
-## RPC updates and performance (1.4.0)
-
-MPC is still polled every five seconds, including while paused, stopped or offline. Discord receives the final activity on changes to media, playback, artwork, text, buttons or links. A drift of more than 1.5 seconds from the last successful update corrects the clock. Positive playback speed multipliers reported by the player scale the playing timestamps. Failed sends and clears can retry on the next poll. Closing MPC clears the activity once. Reconnecting to Discord starts a fresh session. Config and TXT watchers remain active during playback.
-
-For two episodes in one file, the title and release date switch at the midpoint. For example, a 44-minute `[Kusonime] Korra Book 3 - 01-02.mkv` switches to episode 2 at 22:00 on the next poll. Seeking back selects episode 1. The progress bar covers the full file. Unknown duration and longer ranges retain the first episode. Equal halves are an estimate, independent of chapter boundaries. When automatic episode titles are enabled and no title is available, the episode number can still be shown.
-
-Run `npm run benchmark:performance` to simulate two hours of steady playback followed by pause, resume, seeks, slideshow, idle, offline, failures and reconnect. The harness measures the local Node process with temporary JSON files and simulated MPC, metadata and Discord. Counts include failed attempts. Cache hits refer to ID reads. CPU time, peak RSS, event loop delay and read latency describe an accelerated run. They do not measure two hours of real desktop usage. To compare versions, run the same benchmark script in each checkout with the same Node version and dependencies.
-
-## Filename parser and offline benchmark (1.2.0)
-
-The parser combines explicit episode markers, release numbers, folder context, embedded FFprobe titles and TV/movie candidates from `@ctrl/video-filename-parser`. A season specified in `titles_sX.txt` takes precedence. Ranges such as `01-02` are recorded in the log. NCOP, NCED, trailers and other extras skip episode lookup.
-
-Run `npm test` for the portable regression suite. Run `npm run benchmark:parser` for the local collection under `/mnt/External/Not Watched` and `/mnt/External/Videos`, or pass your own folders:
-
-```sh
-npm run benchmark:parser -- "/path/to/shows" "/path/to/movies" --verbose
-```
-
-The scan reads directory entries and parser configuration locally. It skips symlinks and hidden entries, does not open videos, run FFprobe, call APIs or write caches. Use `--unlabelled` to list files missing from the optional local reference. The Git-ignored `.parser-reference.json` maps the first 24 hex characters of SHA-256 of `folderBasename/filename` to arrays such as `["tv",2,1,2]` (season 2, episodes 1 and 2), `["movie"]`, `["extra"]` or `["unknown"]`. Without a reference the command reports counts only. Labels come from filename and folder conventions, not verified TMDb records. The command exits nonzero on mismatches, unreadable folders or an empty scan.
+[Installation](#installation) · [First setup](#first-setup) · [Configuration](#configuration) · [Troubleshooting](#troubleshooting)
 
 ## Preview
 
@@ -73,26 +55,11 @@ The scan reads directory entries and parser configuration locally. It skips syml
 
 Install these before running the script:
 
-- **[Node.js](https://nodejs.org/en/download) v18+ with npm**
+- **[Node.js](https://nodejs.org/en/download) LTS** with npm
 - **Media Player Classic**: [MPC-HC](https://github.com/clsid2/mpc-hc), [MPC-BE](https://github.com/Aleksoid1978/MPC-BE), or [MPC-QT](https://github.com/mpc-qt/mpc-qt)
 - **FFprobe** from [FFmpeg](https://www.ffmpeg.org), available in `PATH`
 - **Discord**
 - **Internet access** for TMDb and AniList lookups
-
-Install the Node.js packages with:
-
-```bash
-npm install
-```
-
-Main packages:
-
-- `@xhayper/discord-rpc`
-- `axios`
-- `@ctrl/video-filename-parser`
-- `pm2`
-
-AniList uses its GraphQL API through the existing HTTP client, so it does not need a separate npm package.
 
 ## Installation
 
@@ -160,7 +127,7 @@ You can use the graphical menu or run:
 node menu.js
 ```
 
-The terminal version uses a readline menu.
+The terminal menu uses readline.
 
 ## Menu
 
@@ -188,8 +155,6 @@ Set the `TMDB_TOKEN` environment variable or save the token alone in `.tmdb-toke
 
 The existing menu and `personal_tmdb_token` in `config.json` still take priority over the environment and file. Keep personal tokens out of commits because `config.json` is tracked. Without a token the player, local titles and existing cache still work.
 
-Run `npm test` for offline regression tests.
-
 ## How Metadata Lookup Works
 
 The script checks metadata in this order:
@@ -202,19 +167,15 @@ FFprobe can provide an embedded title and episode markers, but never a TMDb or M
 
 When the script cannot find a title tag, it uses the filename.
 
-### Filename Search
+### Filename Detection
 
-### Smart Metadata Resolver (1.3.0)
+The app uses the filename, folder name and embedded FFprobe title to identify the show and episode. A season specified in `titles_sX.txt` takes precedence. The app skips episode lookups for extras such as NCOP, NCED and trailers.
+
+### Smart Metadata Resolver
 
 When no explicit ID or usable cache entry is available, the resolver ranks TMDb candidates by normalized title, original title, aliases, release year, media type and available season information. The score is a heuristic, not a probability. Candidates below 76 points or less than five points ahead of another result are skipped for that search. The resolver retries eligible title variants and can leave the result unresolved instead of storing an uncertain ID.
 
 With `romajiTitle` enabled, unresolved searches can send the parsed title to AniList to try English, romaji, native and synonym aliases. Search results are reused in memory, including a short cooldown after rate limiting. No new API key is needed.
-
-### Metadata benchmark
-
-- `npm run benchmark:metadata` runs offline ranking and title-selection checks against fixed cases.
-- `npm run benchmark:metadata -- --live` contacts TMDb and AniList for five public test cases only, checks IDs and repeat lookups, and removes its temporary cache. It uses the configured TMDb token and requires network access. Online results may change.
-- `npm run benchmark:metadata -- --library` audits existing local caches read-only under the parser benchmark roots. Append quoted folder paths to use different roots. It reports missing IDs, rejected alternatives and conflicts for titles with known references. Other IDs are counted, not certified as correct.
 
 ## Anime Titles with AniList
 
@@ -443,9 +404,9 @@ Example:
 
 The script fetches and caches TMDb posters for each video.
 
-### Portrait Poster (optional, v1.2.1)
+### Portrait Poster (optional)
 
-Open **Edit Switches** and choose **6** in the terminal or **Portrait Poster via wsrv.nl** in Windows Forms or KDE. You can also set `"portraitPoster": true` in `config.json`. After loading v1.2.1, toggling this setting refreshes the current activity without restarting or fetching metadata again.
+Open **Edit Switches** and choose **6** in the terminal or **Portrait Poster via wsrv.nl** in Windows Forms or KDE. You can also set `"portraitPoster": true` in `config.json`. Toggling this setting refreshes the current activity without restarting or fetching metadata again.
 
 - **OFF** (default) sends the original TMDb artwork directly and keeps the existing playback icon and tooltip.
 - **ON** sends the public TMDb image URL to [wsrv.nl](https://wsrv.nl/docs/fit#contain) to fit the full poster inside a transparent 1024 × 1024 PNG. Discord receives the transformed URL. The small playback icon and tooltip are omitted only when this mode succeeds.
@@ -563,6 +524,14 @@ Cached data lets the script reuse previous TMDb and AniList results when display
 The script keeps trying until Discord becomes available again.
 
 ## Rich Presence
+
+While connected to Discord, the app checks MPC every five seconds. The progress bar shows the original video duration at any playback speed. Discord's clock runs at normal speed, so the displayed position can briefly drift between updates. Closing MPC clears the activity.
+
+### Two episodes in one file
+
+For a 44-minute file named `Korra Book 3 - 01-02.mkv`, the title and release date switch to episode 2 on the first check at or after 22:00. Seeking back before 22:00 restores episode 1. The progress bar covers the full file.
+
+The split uses the midpoint regardless of chapter boundaries. If the duration is unknown or the file contains more than two episodes, the app keeps the first episode. If automatic episode titles are enabled and a title is missing, the app can still show the episode number.
 
 ### Playing
 

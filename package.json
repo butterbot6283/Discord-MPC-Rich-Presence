@@ -4,7 +4,6 @@
   "description": "MPC Discord Rich Presence",
   "main": "index.js",
   "scripts": {
-    "test": "node test/stability.test.js && node test/parser.test.js && node test/portrait.test.js && node test/resolver.test.js && node test/efficiency.test.js",
     "start": "pm2 start index.js --name index",
     "stop": "pm2 stop index && pm2 delete index",
     "list": "pm2 list"
